@@ -18,3 +18,14 @@ venv/
 # File sementara
 *.tmp
 *.log
+
+# Hasil eksperimen dan ekstraksi fitur
+dataset_mc_unet/experiment_output/
+
+# File hasil ekstraksi
+*.csv.gz
+*.joblib
+
+# Cache Python
+__pycache__/
+*.pyc
