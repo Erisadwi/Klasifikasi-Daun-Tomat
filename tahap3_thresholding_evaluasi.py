@@ -19,10 +19,13 @@ BEST_RGB_DIR = os.path.join(SEG_OUT_DIR, "best_segmented_rgb")
 # Daftar skenario filtering dari tahap sebelumnya
 FILTER_SCENARIOS = [
     "01_no_filter_baseline",
-    "02_gaussian_3x3",
-    "03_median_3x3",
-    "04_conservative_3x3"
+    "02_gaussian_5x5",
+    "03_median_5x5",
+    "04_conservative_5x5"
 ]
+
+# Samakan dengan GT_TARGET_MODE di kode ke-2 ("whole_leaf" atau "disease_only")
+TARGET_MODE = "disease_only"
 
 # Radius elemen struktural cakram (disk SE) untuk Local Threshold (Persamaan 13-14)
 # Catatan: Di jurnal tertulis 1000, namun untuk resolusi foto standar disesuaikan agar tidak melebihi ukuran citra
@@ -34,14 +37,19 @@ LOCAL_SE_RADIUS = 35
 def threshold_iterative(gray_img):
     """
     (1) Iterative Method - Persamaan (2) - (5) jurnal Yu et al. (2022)
+    Dihitung khusus pada piksel non-nol (area daun) agar background hitam tidak mengganggu.
     """
-    z_max = float(np.max(gray_img))
-    z_min = float(np.min(gray_img))
+    valid_pixels = gray_img[gray_img > 0]
+    if valid_pixels.size == 0:
+        return np.zeros_like(gray_img, dtype=np.uint8), 0.0
+
+    z_max = float(np.max(valid_pixels))
+    z_min = float(np.min(valid_pixels))
     t_curr = 0.5 * (z_max + z_min)
 
     while True:
-        fg_pixels = gray_img[gray_img > t_curr]
-        bg_pixels = gray_img[gray_img <= t_curr]
+        fg_pixels = valid_pixels[valid_pixels > t_curr]
+        bg_pixels = valid_pixels[valid_pixels <= t_curr]
 
         z_a = float(np.mean(fg_pixels)) if fg_pixels.size > 0 else t_curr
         z_b = float(np.mean(bg_pixels)) if bg_pixels.size > 0 else t_curr
@@ -51,7 +59,6 @@ def threshold_iterative(gray_img):
             break
         t_curr = t_next
 
-    # Persamaan (5): g1(x,y) = 1 jika f(x,y) > Tk, else 0
     binary = np.where(gray_img > t_curr, 255, 0).astype(np.uint8)
     return binary, t_curr
 
@@ -59,18 +66,25 @@ def threshold_iterative(gray_img):
 def threshold_otsu(gray_img):
     """
     (2) OTSU Algorithm - Persamaan (6) - (12) jurnal Yu et al. (2022)
+    Mengabaikan histogram bin 0 (latar belakang hitam hasil masking daun).
     """
-    # Hitung histogram probabilitas pi untuk k in [0, 255]
-    hist = cv2.calcHist([gray_img], [0], None, [256], [0, 256]).ravel()
-    total_pixels = gray_img.size
+    valid_pixels = gray_img[gray_img > 0]
+    if valid_pixels.size == 0:
+        return np.zeros_like(gray_img, dtype=np.uint8), 0.0
+
+    hist = cv2.calcHist([valid_pixels], [0], None, [256], [0, 256]).ravel()
+    hist[0] = 0  # Abaikan piksel 0
+    total_pixels = np.sum(hist)
+    if total_pixels == 0:
+        return np.zeros_like(gray_img, dtype=np.uint8), 0.0
+
     prob = hist / total_pixels
     gray_levels = np.arange(256, dtype=np.float64)
 
     best_thresh = 0
     max_variance = -1.0
 
-    # Telusuri tingkat keabuan 0 ~ 255 mencari varians antar-kelas terbesar (Persamaan 8)
-    for k in range(256):
+    for k in range(1, 256):
         p1 = np.sum(prob[:k + 1])
         p2 = 1.0 - p1
         if p1 <= 0.0 or p2 <= 0.0:
@@ -79,13 +93,11 @@ def threshold_otsu(gray_img):
         m1 = np.sum(gray_levels[:k + 1] * prob[:k + 1]) / p1
         m2 = np.sum(gray_levels[k + 1:] * prob[k + 1:]) / p2
 
-        # Persamaan (8): sigma^2 = p1 * p2 * (m1 - m2)^2
         between_var = p1 * p2 * ((m1 - m2) ** 2)
         if between_var > max_variance:
             max_variance = between_var
             best_thresh = k
 
-    # Persamaan (12): g2(x,y) = 1 jika f(x,y) > Th, else 0
     binary = np.where(gray_img > best_thresh, 255, 0).astype(np.uint8)
     return binary, float(best_thresh)
 
@@ -94,25 +106,17 @@ def threshold_local(gray_img, radius=35):
     """
     (3) Local Threshold Segmentation Method - Persamaan (13) - (14) jurnal Yu et al. (2022)
     """
-    # Buat elemen struktural berbentuk cakram (disk-shaped SE)
     r = min(radius, min(gray_img.shape[:2]) // 4)
     r = max(r, 3)
     y, x = np.ogrid[-r:r + 1, -r:r + 1]
     disk_se = (x**2 + y**2 <= r**2).astype(np.uint8)
 
-    # Operasi morfologi opening f0(x,y)
     f0 = cv2.morphologyEx(gray_img, cv2.MORPH_OPEN, disk_se)
-
-    # Ambang global T0 pada citra hasil opening f0(x,y)
     _, t0 = threshold_otsu(f0)
 
-    # Persamaan (13): T(x,y) = f0(x,y) + T0
     t_xy = f0.astype(np.float32) + t0
-
-    # Persamaan (14): g3(x,y) = 1 jika f(x,y) >= T(x,y), else 0
-    binary = np.where(gray_img.astype(np.float32) >= t_xy, 255, 0).astype(np.uint8)
+    binary = np.where((gray_img > 0) & (gray_img.astype(np.float32) >= t_xy), 255, 0).astype(np.uint8)
     return binary, float(t0)
-
 
 # ==============================================================================
 # 2. PERHITUNGAN 5 METRIK EVALUASI SEGMENTASI (PERSAMAAN 15 - 19 JURNAL)
@@ -121,44 +125,37 @@ def compute_segmentation_metrics(pred_bin, gt_bin):
     """
     Menghitung Precision, DSC, OE, TPR, dan FPR sesuai Persamaan (15) - (19) jurnal.
     """
-    # Pastikan polaritas otomatis selaras jika objek daun lebih gelap dari latar belakang
-    # (Mengacu pada sifat objek daun vs latar belakang foto)
     pred_bool = (pred_bin > 0)
     gt_bool = (gt_bin > 0)
 
-    # Jika hasil thresholding terbalik (latar belakang jadi putih), balikkan binerisasi
-    inv_pred_bool = ~pred_bool
-    dsc_normal = (2.0 * np.logical_and(pred_bool, gt_bool).sum()) / (pred_bool.sum() + gt_bool.sum() + 1e-8)
-    dsc_inv = (2.0 * np.logical_and(inv_pred_bool, gt_bool).sum()) / (inv_pred_bool.sum() + gt_bool.sum() + 1e-8)
-    if dsc_inv > dsc_normal:
-        pred_bool = inv_pred_bool
-
-    # Tutup lubang hitam di dalam area daun agar bercak penyakit tidak terhapus
-    pred_bool = binary_fill_holes(pred_bool)
-    pred_bin = np.where(pred_bool, 255, 0).astype(np.uint8)
+    if TARGET_MODE == "whole_leaf":
+        # Pembalikan polaritas & fill holes hanya aman jika target adalah daun utuh
+        inv_pred_bool = ~pred_bool
+        dsc_normal = (2.0 * np.logical_and(pred_bool, gt_bool).sum()) / (pred_bool.sum() + gt_bool.sum() + 1e-8)
+        dsc_inv = (2.0 * np.logical_and(inv_pred_bool, gt_bool).sum()) / (inv_pred_bool.sum() + gt_bool.sum() + 1e-8)
+        if dsc_inv > dsc_normal:
+            pred_bool = inv_pred_bool
+        pred_bool = binary_fill_holes(pred_bool)
+        pred_bin = np.where(pred_bool, 255, 0).astype(np.uint8)
+    else:
+        # Untuk disease_only: bersihkan bintik noise kecil (opening 3x3) tanpa membalik polaritas
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        pred_bin = cv2.morphologyEx(pred_bin, cv2.MORPH_OPEN, kernel)
+        pred_bool = (pred_bin > 0)
 
     tp = float(np.logical_and(pred_bool, gt_bool).sum())
     fp = float(np.logical_and(pred_bool, ~gt_bool).sum())
     fn = float(np.logical_and(~pred_bool, gt_bool).sum())
     tn = float(np.logical_and(~pred_bool, ~gt_bool).sum())
 
-    x_area = float(gt_bool.sum())    # |X| = area ground truth
-    y_area = float(pred_bool.sum())  # |Y| = area prediksi
+    x_area = float(gt_bool.sum())
+    y_area = float(pred_bool.sum())
 
-    # Persamaan (15): Precision = TP / (TP + FP)
     precision = tp / (tp + fp + 1e-8)
-
-    # Persamaan (16): DSC = 2|X n Y| / (|X| + |Y|)
     dsc = (2.0 * tp) / (x_area + y_area + 1e-8)
-
-    # Persamaan (17): OE = 2|X - Y| / (|X| + |Y|)  (selisih simetris / area tidak tumpang tindih)
     symmetric_diff = float(np.logical_xor(gt_bool, pred_bool).sum())
     oe = symmetric_diff / (x_area + y_area + 1e-8)
-
-    # Persamaan (18): TPR = TP / (TP + FN)
     tpr = tp / (tp + fn + 1e-8)
-
-    # Persamaan (19): FPR = FP / (FP + TN)
     fpr = fp / (fp + tn + 1e-8)
 
     return {
