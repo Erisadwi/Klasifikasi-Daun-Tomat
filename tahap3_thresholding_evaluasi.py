@@ -23,9 +23,7 @@ FILTER_SCENARIOS = [
     "03_median_5x5",
     "04_conservative_5x5"
 ]
-
-# Samakan dengan GT_TARGET_MODE di kode ke-2 ("whole_leaf" atau "disease_only")
-TARGET_MODE = "disease_only"
+TARGET_MODE = "whole_leaf"
 
 # Radius elemen struktural cakram (disk SE) untuk Local Threshold (Persamaan 13-14)
 # Catatan: Di jurnal tertulis 1000, namun untuk resolusi foto standar disesuaikan agar tidak melebihi ukuran citra
