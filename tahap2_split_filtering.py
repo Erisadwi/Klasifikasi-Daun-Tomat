@@ -16,8 +16,12 @@ IMAGE_DIR = os.path.join(BASE_DIR, "images")
 JSON_DIR = os.path.join(BASE_DIR, "labels_json")
 MASK_2D_DIR = os.path.join(BASE_DIR, "masks_2d")
 
-# Direktori output utama (akan otomatis dihapus dan dibuat ulang saat dijalankan)
-EXP_DIR = os.path.join(BASE_DIR, "experiment_output")
+# Direktori output utama
+EXP_ROOT = os.path.join(BASE_DIR, "experiment_output")
+
+# Direktori khusus tahap 2 filtering
+EXP_DIR = os.path.join(EXP_ROOT, "stage2_filtering")
+
 GT_BINARY_DIR = os.path.join(EXP_DIR, "00_ground_truth_binary")
 
 # --- HAPUS DATA LAMA & GANTI DENGAN YANG BARU ---
