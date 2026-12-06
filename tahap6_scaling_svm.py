@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import time
 import re
@@ -9,17 +8,8 @@ import pandas as pd
 
 from sklearn.svm import SVC
 from sklearn.model_selection import (
-    GridSearchCV,
-    PredefinedSplit,
-    StratifiedKFold
-)
-
-from sklearn.metrics import (
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    classification_report
+    StratifiedGroupKFold,
+    cross_val_score
 )
 
 
@@ -37,12 +27,19 @@ from sklearn.metrics import (
 #   TOTAL = 16.394 fitur
 #
 # METODE:
-#   - Menggunakan StandardScaler dari Tahap 5.
+#   - Menggunakan hasil StandardScaler dari Tahap 5.
 #   - Tidak melakukan scaling ulang.
-#   - Grid Search menggunakan validation set.
-#   - Jika validation tidak tersedia, menggunakan StratifiedKFold.
+#   - Membandingkan empat kernel SVM:
+#       1. Linear
+#       2. Quadratic
+#       3. Gaussian / RBF
+#       4. Cubic
+#   - Menggunakan 10-fold Stratified Group Cross-Validation.
+#   - Group menggunakan parent_image_id untuk mencegah
+#     variasi augmentasi gambar induk tersebar antar-fold.
 #   - Model final dilatih menggunakan train + validation.
-#   - Test hanya digunakan untuk evaluasi akhir.
+#   - Test hanya digunakan untuk menghasilkan prediksi.
+#   - Evaluasi akhir dilakukan pada Tahap 7.
 # ==============================================================================
 
 
@@ -85,22 +82,16 @@ INPUT_CSV = (
 # OUTPUT TAHAP 6
 # ------------------------------------------------------------------------------
 
-OUTPUT_DIR = Path(
-    r"D:\DATASET_DAUN_TOMAT\stage6_svm_classification"
+OUTPUT_DIR = (
+    EXP_DIR / "stage6_svm_classification"
 )
 
 PREDICTION_DIR = OUTPUT_DIR / "predictions"
 
 MODEL_DIR = OUTPUT_DIR / "models"
 
-REPORT_DIR = OUTPUT_DIR / "classification_reports"
-
 REKAP_CSV = (
     OUTPUT_DIR / "rekap_svm_glcm_lbph.csv"
-)
-
-BEST_MODEL_CSV = (
-    OUTPUT_DIR / "hasil_model_terbaik.csv"
 )
 
 
@@ -119,73 +110,76 @@ EXPECTED_TOTAL_FEATURES = (
 
 
 # ------------------------------------------------------------------------------
-# KONFIGURASI GRID SEARCH
+# KONFIGURASI CROSS-VALIDATION
 # ------------------------------------------------------------------------------
 
-C_VALUES = [
-    0.1,
-    1,
-    10,
-    100
-]
+N_SPLITS = 10
 
-GAMMA_VALUES = [
-    "scale",
-    0.01,
-    0.1,
-    1
-]
-
-
-# Linear, Gaussian/RBF, Quadratic dan Cubic/Polynomial.
-#
-# Polynomial degree 2 = Quadratic
-# Polynomial degree 3 = Cubic
-#
-# Rentang C, gamma dan coef0 merupakan konfigurasi
-# eksperimen penelitian, bukan parameter yang diklaim
-# ditetapkan secara eksplisit oleh Khan et al. (2024).
-
-PARAM_GRID = [
-
-    # --------------------------------------------------------------------------
-    # LINEAR KERNEL
-    # --------------------------------------------------------------------------
-
-    {
-        "kernel": ["linear"],
-        "C": C_VALUES
-    },
-
-    # --------------------------------------------------------------------------
-    # GAUSSIAN / RBF KERNEL
-    # --------------------------------------------------------------------------
-
-    {
-        "kernel": ["rbf"],
-        "C": C_VALUES,
-        "gamma": GAMMA_VALUES
-    },
-
-    # --------------------------------------------------------------------------
-    # QUADRATIC DAN CUBIC / POLYNOMIAL KERNEL
-    # --------------------------------------------------------------------------
-
-    {
-        "kernel": ["poly"],
-        "C": C_VALUES,
-        "gamma": GAMMA_VALUES,
-        "degree": [2, 3],
-        "coef0": [0.0, 1.0]
-    }
-]
-
-
-# Jumlah pekerjaan paralel.
-# Menggunakan 1 untuk mengurangi risiko RAM penuh
-# karena jumlah fitur mencapai 16.394.
+RANDOM_STATE = 42
 
 N_JOBS = 1
+
+CACHE_SIZE = 500
+
+
+# ------------------------------------------------------------------------------
+# KONFIGURASI EMPAT KERNEL SVM
+# ------------------------------------------------------------------------------
+
+# Parameter berikut merupakan konfigurasi tetap eksperimen.
+# Parameter ini bukan hasil tuning dan bukan klaim parameter
+# terbaik yang ditetapkan oleh Khan et al. (2024).
+
+KERNEL_CONFIGS = [
+
+    # --------------------------------------------------------------------------
+    # 1. LINEAR
+    # --------------------------------------------------------------------------
+
+    {
+        "kernel_name": "Linear",
+        "kernel": "linear",
+        "C": 1.0
+    },
+
+    # --------------------------------------------------------------------------
+    # 2. QUADRATIC
+    # --------------------------------------------------------------------------
+
+    {
+        "kernel_name": "Quadratic",
+        "kernel": "poly",
+        "degree": 2,
+        "C": 1.0,
+        "gamma": "scale",
+        "coef0": 0.0
+    },
+
+    # --------------------------------------------------------------------------
+    # 3. GAUSSIAN / RBF
+    # --------------------------------------------------------------------------
+
+    {
+        "kernel_name": "Gaussian",
+        "kernel": "rbf",
+        "C": 1.0,
+        "gamma": "scale"
+    },
+
+    # --------------------------------------------------------------------------
+    # 4. CUBIC
+    # --------------------------------------------------------------------------
+
+    {
+        "kernel_name": "Cubic",
+        "kernel": "poly",
+        "degree": 3,
+        "C": 1.0,
+        "gamma": "scale",
+        "coef0": 0.0
+    }
+
+]
 
 
 # ==============================================================================
@@ -370,6 +364,12 @@ def muat_dataset():
 
     if "parent_image_id" in df.columns:
 
+        if df["parent_image_id"].isna().any():
+
+            raise ValueError(
+                "Ditemukan parent_image_id kosong pada dataset."
+            )
+
         parent_split_count = (
             df.groupby("parent_image_id")["split"]
             .nunique()
@@ -475,195 +475,122 @@ def muat_dataset():
 
 
 # ==============================================================================
-# 3. MEMBANGUN GRID SEARCH
+# 3. MEMBANGUN FOLD CROSS-VALIDATION
 # ==============================================================================
 
-def buat_grid_search(
+def buat_fold_cross_validation(
     X_train,
     y_train,
-    X_val=None,
-    y_val=None
+    groups_train
 ):
 
     """
-    Jika validation tersedia:
-        Menggunakan PredefinedSplit.
+    Membuat 10-fold Stratified Group Cross-Validation.
 
-        Train      = -1
-        Validation = 0
+    Stratified:
+        Menjaga proporsi kelas pada setiap fold.
 
-    Jika validation tidak tersedia:
-        Menggunakan StratifiedKFold pada training.
+    Group:
+        Memastikan parent_image_id yang sama tidak tersebar
+        pada training fold dan validation fold.
     """
 
-    # --------------------------------------------------------------------------
-    # VALIDATION SET TERSEDIA
-    # --------------------------------------------------------------------------
+    jumlah_parent = pd.Series(
+        groups_train
+    ).nunique()
 
-    if X_val is not None and len(X_val) > 0:
+    if jumlah_parent < N_SPLITS:
 
-        X_tune = np.vstack(
-            [
-                X_train,
-                X_val
-            ]
+        raise ValueError(
+            f"Jumlah parent image hanya {jumlah_parent}. "
+            f"Tidak cukup untuk {N_SPLITS}-fold CV."
         )
 
-        y_tune = np.concatenate(
-            [
-                y_train,
-                y_val
-            ]
-        )
+    cv_strategy = StratifiedGroupKFold(
+        n_splits=N_SPLITS,
+        shuffle=True,
+        random_state=RANDOM_STATE
+    )
 
-        test_fold = np.concatenate(
-            [
-                np.full(
-                    len(X_train),
-                    -1,
-                    dtype=int
-                ),
-
-                np.zeros(
-                    len(X_val),
-                    dtype=int
-                )
-            ]
+    cv_splits = list(
+        cv_strategy.split(
+            X_train,
+            y_train,
+            groups_train
         )
+    )
 
-        cv_strategy = PredefinedSplit(
-            test_fold=test_fold
-        )
-
-        print(
-            "Strategi tuning: PredefinedSplit"
-        )
-
-        print(
-            "Training set digunakan untuk fitting."
-        )
-
-        print(
-            "Validation set digunakan untuk scoring."
-        )
+    seluruh_kelas = set(
+        np.unique(y_train)
+    )
 
     # --------------------------------------------------------------------------
-    # VALIDATION TIDAK TERSEDIA
+    # VALIDASI HASIL PEMBAGIAN FOLD
     # --------------------------------------------------------------------------
 
-    else:
+    for fold_idx, (train_idx, val_idx) in enumerate(
+        cv_splits,
+        start=1
+    ):
 
-        class_counts = pd.Series(
-            y_train
-        ).value_counts()
+        y_fold_train = y_train[
+            train_idx
+        ]
 
-        min_class_count = int(
-            class_counts.min()
+        y_fold_val = y_train[
+            val_idx
+        ]
+
+        groups_fold_train = set(
+            groups_train[train_idx]
         )
 
-        n_splits = min(
-            5,
-            min_class_count
+        groups_fold_val = set(
+            groups_train[val_idx]
         )
 
-        if n_splits < 2:
+        # Memastikan tidak ada parent image yang bocor.
+
+        if groups_fold_train.intersection(
+            groups_fold_val
+        ):
 
             raise ValueError(
-                "Jumlah sampel per kelas tidak cukup "
-                "untuk StratifiedKFold."
+                f"Data leakage ditemukan pada fold {fold_idx}."
             )
 
-        cv_strategy = StratifiedKFold(
-            n_splits=n_splits,
-            shuffle=True,
-            random_state=42
-        )
+        # Memastikan semua kelas terdapat pada data training fold.
 
-        X_tune = X_train
+        if set(np.unique(y_fold_train)) != seluruh_kelas:
 
-        y_tune = y_train
+            raise ValueError(
+                f"Tidak semua kelas terdapat pada training fold "
+                f"{fold_idx}. Periksa distribusi parent image."
+            )
 
-        print(
-            f"Strategi tuning: StratifiedKFold "
-            f"({n_splits} folds)"
-        )
+        # Memastikan semua kelas terdapat pada validation fold.
 
-    # --------------------------------------------------------------------------
-    # GRID SEARCH
-    # --------------------------------------------------------------------------
+        if set(np.unique(y_fold_val)) != seluruh_kelas:
 
-    grid = GridSearchCV(
+            raise ValueError(
+                f"Tidak semua kelas terdapat pada validation fold "
+                f"{fold_idx}. Periksa distribusi parent image."
+            )
 
-        estimator=SVC(
-            decision_function_shape="ovr",
-            cache_size=500
-        ),
-
-        param_grid=PARAM_GRID,
-
-        cv=cv_strategy,
-
-        scoring="f1_macro",
-
-        refit=False,
-
-        n_jobs=N_JOBS,
-
-        verbose=2,
-
-        error_score="raise"
+    print(
+        f"\nCross-validation berhasil dibentuk: "
+        f"{len(cv_splits)} fold."
     )
 
-    grid.fit(
-        X_tune,
-        y_tune
+    print(
+        "Pemeriksaan group leakage: LULUS."
     )
 
-    return grid
+    return cv_splits
 
 
 # ==============================================================================
-# 4. EVALUASI MODEL
-# ==============================================================================
-
-def evaluasi_model(
-    y_true,
-    y_pred
-):
-
-    return {
-
-        "accuracy": accuracy_score(
-            y_true,
-            y_pred
-        ),
-
-        "precision_macro": precision_score(
-            y_true,
-            y_pred,
-            average="macro",
-            zero_division=0
-        ),
-
-        "recall_macro": recall_score(
-            y_true,
-            y_pred,
-            average="macro",
-            zero_division=0
-        ),
-
-        "f1_macro": f1_score(
-            y_true,
-            y_pred,
-            average="macro",
-            zero_division=0
-        )
-
-    }
-
-
-# ==============================================================================
-# 5. KLASIFIKASI SETIAP KOMBINASI DATASET
+# 4. KLASIFIKASI SETIAP KOMBINASI DATASET
 # ==============================================================================
 
 def klasifikasi_per_kombinasi(
@@ -729,7 +656,24 @@ def klasifikasi_per_kombinasi(
             continue
 
         # ----------------------------------------------------------------------
-        # B. PENGAMBILAN FITUR
+        # B. VALIDASI PARENT IMAGE
+        # ----------------------------------------------------------------------
+
+        if "parent_image_id" not in train_df.columns:
+
+            raise ValueError(
+                "Kolom parent_image_id diperlukan untuk "
+                "StratifiedGroupKFold."
+            )
+
+        if train_df["parent_image_id"].isna().any():
+
+            raise ValueError(
+                "Ditemukan parent_image_id kosong pada data training."
+            )
+
+        # ----------------------------------------------------------------------
+        # C. PENGAMBILAN FITUR TRAINING
         # ----------------------------------------------------------------------
 
         X_train = train_df[
@@ -740,16 +684,21 @@ def klasifikasi_per_kombinasi(
             "class_name"
         ].to_numpy()
 
+        groups_train = train_df[
+            "parent_image_id"
+        ].astype(str).to_numpy()
+
+        # ----------------------------------------------------------------------
+        # D. PENGAMBILAN FITUR TEST
+        # ----------------------------------------------------------------------
+
         X_test = test_df[
             feature_cols
         ].to_numpy(dtype=np.float32)
 
-        y_test = test_df[
-            "class_name"
-        ].to_numpy()
-
-        X_val = None
-        y_val = None
+        # ----------------------------------------------------------------------
+        # E. DATA FINAL TRAINING
+        # ----------------------------------------------------------------------
 
         if not val_df.empty:
 
@@ -760,122 +709,6 @@ def klasifikasi_per_kombinasi(
             y_val = val_df[
                 "class_name"
             ].to_numpy()
-
-        print(
-            f"Jumlah Train : {len(train_df)}"
-        )
-
-        print(
-            f"Jumlah Val   : {len(val_df)}"
-        )
-
-        print(
-            f"Jumlah Test  : {len(test_df)}"
-        )
-
-        print(
-            f"Jumlah Fitur : {len(feature_cols)}"
-        )
-
-        # ----------------------------------------------------------------------
-        # C. GRID SEARCH
-        # ----------------------------------------------------------------------
-
-        print(
-            "\n[GRID SEARCH] Mencari hyperparameter terbaik..."
-        )
-
-        t_grid_start = time.perf_counter()
-
-        grid = buat_grid_search(
-            X_train,
-            y_train,
-            X_val,
-            y_val
-        )
-
-        grid_seconds = (
-            time.perf_counter()
-            - t_grid_start
-        )
-
-        best_params = grid.best_params_
-
-        best_tuning_f1 = float(
-            grid.best_score_
-        )
-
-        print(
-            "\nHyperparameter terbaik:"
-        )
-
-        print(
-            best_params
-        )
-
-        print(
-            f"Best tuning F1-macro: {best_tuning_f1:.4f}"
-        )
-
-        # ----------------------------------------------------------------------
-        # D. MODEL UNTUK EVALUASI VALIDATION
-        # ----------------------------------------------------------------------
-
-        val_metrics = {
-
-            "accuracy": np.nan,
-            "precision_macro": np.nan,
-            "recall_macro": np.nan,
-            "f1_macro": np.nan
-
-        }
-
-        y_val_pred = None
-
-        if not val_df.empty:
-
-            print(
-                "\n[VALIDATION] Evaluasi validation set..."
-            )
-
-            val_model = SVC(
-
-                decision_function_shape="ovr",
-
-                cache_size=500,
-
-                **best_params
-            )
-
-            # Model validation hanya dilatih menggunakan training.
-
-            val_model.fit(
-                X_train,
-                y_train
-            )
-
-            y_val_pred = val_model.predict(
-                X_val
-            )
-
-            val_metrics = evaluasi_model(
-                y_val,
-                y_val_pred
-            )
-
-        # ----------------------------------------------------------------------
-        # E. TRAINING MODEL FINAL
-        # ----------------------------------------------------------------------
-
-        print(
-            "\n[TRAINING] Melatih model SVM final..."
-        )
-
-        t_train_start = time.perf_counter()
-
-        if not val_df.empty:
-
-            # Model final menggunakan gabungan train dan validation.
 
             X_final = np.vstack(
                 [
@@ -897,361 +730,393 @@ def klasifikasi_per_kombinasi(
 
             y_final = y_train
 
-        best_svm = SVC(
-
-            decision_function_shape="ovr",
-
-            cache_size=500,
-
-            **best_params
+        print(
+            f"Jumlah Train       : {len(train_df)}"
         )
 
-        best_svm.fit(
-            X_final,
-            y_final
+        print(
+            f"Jumlah Validation : {len(val_df)}"
         )
 
-        train_seconds = (
-            time.perf_counter()
-            - t_train_start
+        print(
+            f"Jumlah Test        : {len(test_df)}"
+        )
+
+        print(
+            f"Jumlah Fitur       : {len(feature_cols)}"
+        )
+
+        print(
+            f"Jumlah Parent Train: "
+            f"{pd.Series(groups_train).nunique()}"
         )
 
         # ----------------------------------------------------------------------
-        # F. EVALUASI TEST
+        # F. MEMBANGUN 10-FOLD CROSS-VALIDATION
         # ----------------------------------------------------------------------
 
         print(
-            "\n[TESTING] Evaluasi data test..."
+            "\n[10-FOLD CV] Membangun pembagian fold..."
         )
 
-        t_pred_start = time.perf_counter()
-
-        y_test_pred = best_svm.predict(
-            X_test
-        )
-
-        pred_seconds = (
-            time.perf_counter()
-            - t_pred_start
-        )
-
-        test_metrics = evaluasi_model(
-            y_test,
-            y_test_pred
+        cv_splits = buat_fold_cross_validation(
+            X_train,
+            y_train,
+            groups_train
         )
 
         # ----------------------------------------------------------------------
-        # G. CLASSIFICATION REPORT
+        # G. PROSES EMPAT KERNEL SVM
         # ----------------------------------------------------------------------
 
-        report = classification_report(
-            y_test,
-            y_test_pred,
-            digits=4,
-            zero_division=0
-        )
+        for kernel_idx, kernel_config in enumerate(
+            KERNEL_CONFIGS,
+            start=1
+        ):
 
-        print(
-            "\nClassification Report (Test):"
-        )
+            kernel_name = kernel_config["kernel_name"]
 
-        print(report)
+            print("\n" + "-" * 80)
 
-        # ----------------------------------------------------------------------
-        # H. MENAMPILKAN METRIK
-        # ----------------------------------------------------------------------
-
-        print("\nHASIL EVALUASI")
-
-        print(
-            f"Validation Accuracy : "
-            f"{val_metrics['accuracy']:.4f}"
-        )
-
-        print(
-            f"Validation F1-macro : "
-            f"{val_metrics['f1_macro']:.4f}"
-        )
-
-        print(
-            f"Test Accuracy       : "
-            f"{test_metrics['accuracy']:.4f}"
-        )
-
-        print(
-            f"Test Precision      : "
-            f"{test_metrics['precision_macro']:.4f}"
-        )
-
-        print(
-            f"Test Recall         : "
-            f"{test_metrics['recall_macro']:.4f}"
-        )
-
-        print(
-            f"Test F1-macro       : "
-            f"{test_metrics['f1_macro']:.4f}"
-        )
-
-        print(
-            f"Grid Search         : {grid_seconds:.2f} detik"
-        )
-
-        print(
-            f"Final Training      : {train_seconds:.2f} detik"
-        )
-
-        print(
-            f"Prediction          : {pred_seconds:.2f} detik"
-        )
-
-        # ----------------------------------------------------------------------
-        # I. MENENTUKAN DASAR PEMILIHAN MODEL
-        # ----------------------------------------------------------------------
-
-        if not val_df.empty:
-
-            selection_score = float(
-                val_metrics["f1_macro"]
+            print(
+                f"KERNEL {kernel_idx}/{len(KERNEL_CONFIGS)}: "
+                f"{kernel_name}"
             )
 
-            selection_basis = "validation_f1_macro"
+            print("-" * 80)
 
-        else:
+            # ------------------------------------------------------------------
+            # MEMISAHKAN NAMA KERNEL DARI PARAMETER SVC
+            # ------------------------------------------------------------------
 
-            selection_score = best_tuning_f1
+            svm_params = {
+                key: value
+                for key, value in kernel_config.items()
+                if key != "kernel_name"
+            }
 
-            selection_basis = "stratified_kfold_f1_macro"
+            print(
+                f"Parameter SVM: {svm_params}"
+            )
 
-        # ----------------------------------------------------------------------
-        # J. NAMA FILE AMAN
-        # ----------------------------------------------------------------------
+            # ------------------------------------------------------------------
+            # CROSS-VALIDATION
+            # ------------------------------------------------------------------
 
-        safe_combo = re.sub(
-            r"[^A-Za-z0-9_-]+",
-            "_",
-            str(combo)
-        )
+            print(
+                "\n[10-FOLD CV] Menjalankan cross-validation..."
+            )
 
-        # ----------------------------------------------------------------------
-        # K. MENYIMPAN MODEL
-        # ----------------------------------------------------------------------
+            cv_model = SVC(
+                decision_function_shape="ovr",
+                cache_size=CACHE_SIZE,
+                **svm_params
+            )
 
-        model_path = (
-            MODEL_DIR
-            / f"svm_{safe_combo}.joblib"
-        )
+            t_cv_start = time.perf_counter()
 
-        joblib.dump(
-            best_svm,
-            model_path
-        )
+            cv_scores = cross_val_score(
+                estimator=cv_model,
+                X=X_train,
+                y=y_train,
+                cv=cv_splits,
+                scoring="f1_macro",
+                n_jobs=N_JOBS,
+                error_score="raise"
+            )
 
-        # ----------------------------------------------------------------------
-        # L. MENYIMPAN PREDIKSI TEST
-        # ----------------------------------------------------------------------
+            cv_seconds = (
+                time.perf_counter()
+                - t_cv_start
+            )
 
-        test_output = test_df[
-            [
+            cv_f1_mean = float(
+                np.mean(cv_scores)
+            )
+
+            cv_f1_std = float(
+                np.std(cv_scores)
+            )
+
+            print(
+                f"F1 Macro CV Mean : {cv_f1_mean:.4f}"
+            )
+
+            print(
+                f"F1 Macro CV Std  : {cv_f1_std:.4f}"
+            )
+
+            print(
+                f"Waktu 10-Fold CV : {cv_seconds:.2f} detik"
+            )
+
+            # ------------------------------------------------------------------
+            # FINAL TRAINING
+            # ------------------------------------------------------------------
+
+            print(
+                "\n[TRAINING] Melatih model final..."
+            )
+
+            final_model = SVC(
+                decision_function_shape="ovr",
+                cache_size=CACHE_SIZE,
+                **svm_params
+            )
+
+            t_train_start = time.perf_counter()
+
+            final_model.fit(
+                X_final,
+                y_final
+            )
+
+            train_seconds = (
+                time.perf_counter()
+                - t_train_start
+            )
+
+            print(
+                f"Waktu Training: {train_seconds:.2f} detik"
+            )
+
+            # ------------------------------------------------------------------
+            # PREDIKSI TEST
+            # ------------------------------------------------------------------
+
+            print(
+                "\n[PREDIKSI] Menghasilkan prediksi data test..."
+            )
+
+            t_pred_start = time.perf_counter()
+
+            y_test_pred = final_model.predict(
+                X_test
+            )
+
+            pred_seconds = (
+                time.perf_counter()
+                - t_pred_start
+            )
+
+            print(
+                f"Waktu Prediksi: {pred_seconds:.2f} detik"
+            )
+
+            # ------------------------------------------------------------------
+            # NAMA FILE AMAN
+            # ------------------------------------------------------------------
+
+            safe_combo = re.sub(
+                r"[^A-Za-z0-9_-]+",
+                "_",
+                str(combo)
+            )
+
+            safe_kernel = re.sub(
+                r"[^A-Za-z0-9_-]+",
+                "_",
+                kernel_name.lower()
+            )
+
+            # ------------------------------------------------------------------
+            # MENYIMPAN MODEL
+            # ------------------------------------------------------------------
+
+            model_path = (
+                MODEL_DIR
+                / f"svm_{safe_combo}_{safe_kernel}.joblib"
+            )
+
+            joblib.dump(
+                final_model,
+                model_path
+            )
+
+            # ------------------------------------------------------------------
+            # MENYIMPAN PREDIKSI TEST
+            # ------------------------------------------------------------------
+
+            output_cols = [
                 "combo",
                 "split",
                 "sample_id",
                 "class_name"
             ]
-        ].copy()
 
-        test_output = test_output.rename(
-            columns={
-                "class_name": "y_true"
-            }
-        )
+            if "parent_image_id" in test_df.columns:
 
-        test_output["y_pred"] = (
-            y_test_pred
-        )
+                output_cols.append(
+                    "parent_image_id"
+                )
 
-        test_output.to_csv(
-            PREDICTION_DIR
-            / f"prediksi_test_{safe_combo}.csv",
-            index=False
-        )
-
-        # ----------------------------------------------------------------------
-        # M. MENYIMPAN PREDIKSI VALIDATION
-        # ----------------------------------------------------------------------
-
-        if not val_df.empty:
-
-            val_output = val_df[
-                [
-                    "combo",
-                    "split",
-                    "sample_id",
-                    "class_name"
-                ]
+            test_output = test_df[
+                output_cols
             ].copy()
 
-            val_output = val_output.rename(
+            test_output = test_output.rename(
                 columns={
                     "class_name": "y_true"
                 }
             )
 
-            val_output["y_pred"] = (
-                y_val_pred
+            test_output["kernel"] = kernel_name
+
+            test_output["y_pred"] = y_test_pred
+
+            ordered_cols = [
+                "combo",
+                "kernel",
+                "split",
+                "sample_id"
+            ]
+
+            if "parent_image_id" in test_output.columns:
+
+                ordered_cols.append(
+                    "parent_image_id"
+                )
+
+            ordered_cols.extend(
+                [
+                    "y_true",
+                    "y_pred"
+                ]
             )
 
-            val_output.to_csv(
+            test_output = test_output[
+                ordered_cols
+            ]
+
+            prediction_path = (
                 PREDICTION_DIR
-                / f"prediksi_val_{safe_combo}.csv",
+                / f"prediksi_test_{safe_combo}_{safe_kernel}.csv"
+            )
+
+            test_output.to_csv(
+                prediction_path,
                 index=False
             )
 
-        # ----------------------------------------------------------------------
-        # N. MENYIMPAN CLASSIFICATION REPORT
-        # ----------------------------------------------------------------------
+            # ------------------------------------------------------------------
+            # MENYUSUN REKAP HASIL
+            # ------------------------------------------------------------------
 
-        report_path = (
-            REPORT_DIR
-            / f"report_{safe_combo}.txt"
-        )
+            row = {
 
-        with open(
-            report_path,
-            "w",
-            encoding="utf-8"
-        ) as f:
+                "combo": combo,
 
-            f.write(
-                f"KOMBINASI: {combo}\n"
+                "kernel": kernel_name,
+
+                "kernel_type": svm_params["kernel"],
+
+                "degree": svm_params.get(
+                    "degree",
+                    np.nan
+                ),
+
+                "C": svm_params["C"],
+
+                "gamma": svm_params.get(
+                    "gamma",
+                    np.nan
+                ),
+
+                "coef0": svm_params.get(
+                    "coef0",
+                    np.nan
+                ),
+
+                "jumlah_train": len(train_df),
+
+                "jumlah_val": len(val_df),
+
+                "jumlah_train_final": len(y_final),
+
+                "jumlah_test": len(test_df),
+
+                "jumlah_parent_train": pd.Series(
+                    groups_train
+                ).nunique(),
+
+                "jumlah_fitur_glcm": EXPECTED_GLCM_FEATURES,
+
+                "jumlah_fitur_lbph": EXPECTED_LBPH_FEATURES,
+
+                "jumlah_fitur_total": len(feature_cols),
+
+                "cv_folds": N_SPLITS,
+
+                "cv_f1_macro_mean": round(
+                    cv_f1_mean,
+                    4
+                ),
+
+                "cv_f1_macro_std": round(
+                    cv_f1_std,
+                    4
+                ),
+
+                "cv_time_sec": round(
+                    cv_seconds,
+                    2
+                ),
+
+                "train_time_sec": round(
+                    train_seconds,
+                    2
+                ),
+
+                "pred_time_sec": round(
+                    pred_seconds,
+                    2
+                ),
+
+                "model_path": str(
+                    model_path
+                ),
+
+                "prediction_path": str(
+                    prediction_path
+                )
+
+            }
+
+            rekap_rows.append(row)
+
+            # ------------------------------------------------------------------
+            # MELEPAS OBJEK BESAR
+            # ------------------------------------------------------------------
+
+            del cv_model
+            del final_model
+            del cv_scores
+            del y_test_pred
+            del test_output
+
+            print(
+                f"\n[SELESAI] {combo} - {kernel_name}"
             )
-
-            f.write(
-                f"BEST PARAMS: {best_params}\n"
-            )
-
-            f.write(
-                f"BEST TUNING F1: {best_tuning_f1:.4f}\n"
-            )
-
-            f.write(
-                f"SELECTION BASIS: {selection_basis}\n\n"
-            )
-
-            f.write(
-                "VALIDATION METRICS\n"
-            )
-
-            f.write(
-                str(val_metrics)
-            )
-
-            f.write(
-                "\n\nCLASSIFICATION REPORT (TEST)\n"
-            )
-
-            f.write(report)
-
-        # ----------------------------------------------------------------------
-        # O. MENYUSUN REKAP
-        # ----------------------------------------------------------------------
-
-        row = {
-
-            "combo": combo,
-
-            "jumlah_train": len(train_df),
-
-            "jumlah_val": len(val_df),
-
-            "jumlah_train_final": len(y_final),
-
-            "jumlah_test": len(test_df),
-
-            "jumlah_fitur_glcm": EXPECTED_GLCM_FEATURES,
-
-            "jumlah_fitur_lbph": EXPECTED_LBPH_FEATURES,
-
-            "jumlah_fitur_total": len(feature_cols),
-
-            "kernel": best_params["kernel"],
-
-            "best_params": str(best_params),
-
-            "best_tuning_f1_macro": round(
-                best_tuning_f1,
-                4
-            ),
-
-            "selection_basis": selection_basis,
-
-            "selection_score": round(
-                selection_score,
-                4
-            ),
-
-            "val_accuracy": val_metrics["accuracy"],
-
-            "val_precision_macro": val_metrics["precision_macro"],
-
-            "val_recall_macro": val_metrics["recall_macro"],
-
-            "val_f1_macro": val_metrics["f1_macro"],
-
-            "test_accuracy": round(
-                float(test_metrics["accuracy"]),
-                4
-            ),
-
-            "test_precision_macro": round(
-                float(test_metrics["precision_macro"]),
-                4
-            ),
-
-            "test_recall_macro": round(
-                float(test_metrics["recall_macro"]),
-                4
-            ),
-
-            "test_f1_macro": round(
-                float(test_metrics["f1_macro"]),
-                4
-            ),
-
-            "grid_search_sec": round(
-                grid_seconds,
-                2
-            ),
-
-            "train_time_sec": round(
-                train_seconds,
-                2
-            ),
-
-            "pred_time_sec": round(
-                pred_seconds,
-                2
-            ),
-
-            "model_path": str(
-                model_path
-            )
-
-        }
-
-        rekap_rows.append(row)
 
         # ----------------------------------------------------------------------
-        # P. MELEPAS OBJEK BESAR
+        # MELEPAS ARRAY KOMBINASI
         # ----------------------------------------------------------------------
 
-        del grid
+        del X_train
+        del y_train
+        del X_test
+        del X_final
+        del y_final
+        del groups_train
+        del cv_splits
 
         if not val_df.empty:
-            del val_model
+
+            del X_val
+            del y_val
 
         print(
-            f"\n[SELESAI] Kombinasi {combo}"
+            f"\n[SELESAI] Seluruh kernel untuk kombinasi {combo}"
         )
 
     if not rekap_rows:
@@ -1264,7 +1129,7 @@ def klasifikasi_per_kombinasi(
 
 
 # ==============================================================================
-# 6. MENYIMPAN REKAP HASIL
+# 5. MENYIMPAN REKAP HASIL KLASIFIKASI
 # ==============================================================================
 
 def simpan_rekap(df_rekap):
@@ -1274,7 +1139,7 @@ def simpan_rekap(df_rekap):
     )
 
     # --------------------------------------------------------------------------
-    # REKAP SELURUH KOMBINASI
+    # MENYIMPAN SELURUH HASIL KERNEL DAN KOMBINASI
     # --------------------------------------------------------------------------
 
     df_rekap.to_csv(
@@ -1282,40 +1147,21 @@ def simpan_rekap(df_rekap):
         index=False
     )
 
+    print(
+        f"\nRekap seluruh hasil:\n{REKAP_CSV}"
+    )
+
     # --------------------------------------------------------------------------
-    # PEMILIHAN MODEL TERBAIK
-    #
-    # TIDAK menggunakan test_f1_macro untuk memilih model.
-    # Menggunakan selection_score dari validation atau CV.
+    # PERINGKAT BERDASARKAN CROSS-VALIDATION
     # --------------------------------------------------------------------------
 
     df_rank = df_rekap.sort_values(
-        by=[
-            "selection_score",
-            "best_tuning_f1_macro"
-        ],
-        ascending=[
-            False,
-            False
-        ]
-    )
-
-    df_rank.head(1).to_csv(
-        BEST_MODEL_CSV,
-        index=False
+        by="cv_f1_macro_mean",
+        ascending=False
     )
 
     print(
-        f"\nRekap seluruh kombinasi:\n{REKAP_CSV}"
-    )
-
-    print(
-        f"\nModel terbaik berdasarkan validation/CV:\n"
-        f"{BEST_MODEL_CSV}"
-    )
-
-    print(
-        "\nPERINGKAT MODEL BERDASARKAN SELECTION SCORE"
+        "\nPERINGKAT MODEL BERDASARKAN 10-FOLD CV"
     )
 
     print(
@@ -1323,17 +1169,26 @@ def simpan_rekap(df_rekap):
             [
                 "combo",
                 "kernel",
-                "selection_basis",
-                "selection_score",
-                "test_accuracy",
-                "test_f1_macro"
+                "cv_f1_macro_mean",
+                "cv_f1_macro_std",
+                "cv_time_sec",
+                "train_time_sec"
             ]
         ].to_string(index=False)
     )
 
+    print(
+        "\nCatatan: peringkat ini hanya berdasarkan cross-validation."
+    )
+
+    print(
+        "Evaluasi akhir test dan penentuan kombinasi terbaik "
+        "dilakukan pada Tahap 7."
+    )
+
 
 # ==============================================================================
-# 7. PROGRAM UTAMA
+# 6. PROGRAM UTAMA
 # ==============================================================================
 
 def main():
@@ -1358,6 +1213,14 @@ def main():
         f"TOTAL FITUR: {EXPECTED_TOTAL_FEATURES}"
     )
 
+    print(
+        "METODE: 10-FOLD STRATIFIED GROUP CROSS-VALIDATION"
+    )
+
+    print(
+        "KERNEL: LINEAR, QUADRATIC, GAUSSIAN, CUBIC"
+    )
+
     print("=" * 80)
 
     # --------------------------------------------------------------------------
@@ -1375,11 +1238,6 @@ def main():
     )
 
     MODEL_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    REPORT_DIR.mkdir(
         parents=True,
         exist_ok=True
     )
@@ -1425,7 +1283,16 @@ def main():
     print("=" * 80)
 
     print(
-        f"Jumlah kombinasi berhasil: {len(df_rekap)}"
+        f"Jumlah kombinasi dataset: "
+        f"{df_rekap['combo'].nunique()}"
+    )
+
+    print(
+        f"Jumlah model SVM: {len(df_rekap)}"
+    )
+
+    print(
+        f"Jumlah kernel: {len(KERNEL_CONFIGS)}"
     )
 
     print(
